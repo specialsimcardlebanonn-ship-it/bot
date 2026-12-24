@@ -1,4 +1,4 @@
-﻿"""Telegram bot: يجلب الأرقام المميزة من Touch (MTC) و Alfa ويرسلها لك.
+"""Telegram bot: يجلب الأرقام المميزة من Touch (MTC) و Alfa ويرسلها لك.
 
 الاستعمال:
   1) انسخ .env.example إلى .env وضع BOT_TOKEN (من @BotFather)
@@ -11,8 +11,10 @@
 import json
 import os
 import socket
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import requests
@@ -37,6 +39,25 @@ CHECK_MIN = int(os.environ.get("CHECK_MINUTES", "2"))
 API = f"https://api.telegram.org/bot{TOKEN}"
 
 
+# ---------- خادم الويب (للاستضافة على 0.0.0.0) ----------
+class HealthHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(b"Bot is running!")
+
+    def log_message(self, format, *args):
+        pass
+
+
+def start_web_server():
+    port = int(os.environ.get("PORT", "8080"))
+    server = HTTPServer(("0.0.0.0", port), HealthHandler)
+    print(f"Web server listening on 0.0.0.0:{port}")
+    server.serve_forever()
+
+
 # ---------- الحالة ----------
 def load_state():
     if STATE_FILE.exists():
@@ -54,17 +75,23 @@ def pretty(n):
 
 # ---------- المصادر ----------
 TOUCH_URL = "https://www.touch.com.lb/api/book-your-number/search"
-TOUCH_CATEGORIES = ["diamondA", "diamondB", "golden", "silver", "bronze", "chrome"]  # أنواع مميزة رسميًا عند Touch
-
-
-TOUCH_LABEL = {"diamondA": "Diamond A", "diamondB": "Diamond B", "golden": "Golden", "silver": "Silver", "bronze": "Bronze", "chrome": "Chrome"}
+TOUCH_CATEGORIES = ["diamondA", "diamondB", "golden", "silver", "bronze", "chrome"]
+TOUCH_LABEL = {
+    "diamondA": "Diamond A",
+    "diamondB": "Diamond B",
+    "golden": "Golden",
+    "silver": "Silver",
+    "bronze": "Bronze",
+    "chrome": "Chrome",
+}
 
 
 def touch_category(cat):
     r = requests.post(
         TOUCH_URL,
         json={"reservation_type": cat, "gsm_pattern": [""] * 8},
-        headers=UA, timeout=30,
+        headers=UA,
+        timeout=30,
     )
     r.raise_for_status()
     return r.json().get("numbers", [])
@@ -98,7 +125,7 @@ def fetch_alfa():
             if d.get("reservation_status") != "available":
                 continue
             tier = d["tier"]["name"]
-            if tier.lower() != "regular":  # بدون الأرقام العادية
+            if tier.lower() != "regular" or d.get("prefix") == "03":
                 out[d["phone_number"]] = f"Alfa ({tier})"
                 PRICES[d["phone_number"]] = d.get("price")
         p = j["pagination"]
@@ -111,7 +138,7 @@ def fetch_alfa():
 def collect():
     """يرجع (الأرقام، الأخطاء، المصادر التي نجح جلبها)."""
     res, errs, ok = {}, [], []
-    with ThreadPoolExecutor(len(TOUCH_CATEGORIES) + 1) as ex:  # كل المصادر معًا
+    with ThreadPoolExecutor(len(TOUCH_CATEGORIES) + 1) as ex:
         alfa = ex.submit(fetch_alfa)
         for n, e, o in ex.map(lambda c: fetch_touch([c]), TOUCH_CATEGORIES):
             res.update(n)
@@ -231,14 +258,14 @@ def flush_outbox(st):
                 send(chat, box[0])
             except Exception as e:
                 print(f"send failed ({len(box)} pending):", safe(e))
-                if "Forbidden" in str(e) or "chat not found" in str(e):  # حظر البوت أو حذف المحادثة
+                if "Forbidden" in str(e) or "chat not found" in str(e):
                     st["chats"].pop(chat, None)
                     st["outbox"].pop(chat, None)
                     save_state(st)
                 break
             box.pop(0)
             save_state(st)
-            time.sleep(1)  # حد تلغرام: رسالة بالثانية تقريبًا لنفس المحادثة
+            time.sleep(1)
 
 
 def check_and_notify(st):
@@ -265,11 +292,12 @@ def single_instance():
 def main():
     if not TOKEN:
         raise SystemExit("ضع BOT_TOKEN في ملف .env")
-    lock = single_instance()  # يبقى محجوزًا طالما البوت يعمل
+    lock = single_instance()
+    threading.Thread(target=start_web_server, daemon=True).start()
     st = load_state()
-    if "ready" not in st:  # ترقية ملف حالة قديم: مصادره محفوظة أصلًا
+    if "ready" not in st:
         st["ready"] = [f"Touch:{c}" for c in TOUCH_CATEGORIES] + ["Alfa"] if st["seen"] else []
-    if "chats" not in st:  # ترقية: من حساب واحد إلى عدة حسابات
+    if "chats" not in st:
         st["chats"] = {str(st["chat_id"]): st["active"]} if st["chat_id"] else {}
     st.setdefault("outbox", {})
     offset, last = None, 0

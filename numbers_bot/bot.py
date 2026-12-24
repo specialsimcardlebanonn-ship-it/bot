@@ -1,0 +1,316 @@
+﻿"""Telegram bot: يجلب الأرقام المميزة من Touch (MTC) و Alfa ويرسلها لك.
+
+الاستعمال:
+  1) انسخ .env.example إلى .env وضع BOT_TOKEN (من @BotFather)
+  2) python bot.py
+  3) ابعت /start للبوت من تلغرام (بيسجل CHAT_ID تلقائيًا)
+بعدها يعمل وحده: يفحص تلقائيًا ويرسل كل رقم مميز جديد برسالة مستقلة، بدون أوامر أو قوائم.
+البوت عام: أي شخص يرسل /start يصله كل رقم جديد.
+(/stop لإيقاف الإشعارات و /start لإعادتها)
+"""
+import json
+import os
+import socket
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import requests
+
+BASE = Path(__file__).parent
+STATE_FILE = BASE / "state.json"
+UA = {"User-Agent": "Mozilla/5.0"}
+
+
+def load_env():
+    f = BASE / ".env"
+    if f.exists():
+        for line in f.read_text(encoding="utf-8").splitlines():
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip())
+
+
+load_env()
+TOKEN = os.environ.get("BOT_TOKEN", "")
+CHECK_MIN = int(os.environ.get("CHECK_MINUTES", "2"))
+API = f"https://api.telegram.org/bot{TOKEN}"
+
+
+# ---------- الحالة ----------
+def load_state():
+    if STATE_FILE.exists():
+        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    return {"chat_id": os.environ.get("CHAT_ID") or None, "seen": [], "active": True}
+
+
+def save_state(s):
+    STATE_FILE.write_text(json.dumps(s), encoding="utf-8")
+
+
+def pretty(n):
+    return f"{n[:2]} {n[2:5]} {n[5:]}"
+
+
+# ---------- المصادر ----------
+TOUCH_URL = "https://www.touch.com.lb/api/book-your-number/search"
+TOUCH_CATEGORIES = ["diamondA", "diamondB", "golden", "silver", "bronze", "chrome"]  # أنواع مميزة رسميًا عند Touch
+
+
+TOUCH_LABEL = {"diamondA": "Diamond A", "diamondB": "Diamond B", "golden": "Golden", "silver": "Silver", "bronze": "Bronze", "chrome": "Chrome"}
+
+
+def touch_category(cat):
+    r = requests.post(
+        TOUCH_URL,
+        json={"reservation_type": cat, "gsm_pattern": [""] * 8},
+        headers=UA, timeout=30,
+    )
+    r.raise_for_status()
+    return r.json().get("numbers", [])
+
+
+def fetch_touch(cats=None):
+    """الفئات المميزة رسميًا فقط. فشل فئة لا يُسقط باقي الفئات."""
+    out, errs, ok = {}, [], []
+    for c in cats or TOUCH_CATEGORIES:
+        try:
+            for n in touch_category(c):
+                out[n] = f"Touch ({TOUCH_LABEL.get(c, c)})"
+            ok.append(f"Touch:{c}")
+        except Exception as e:
+            errs.append(f"Touch {TOUCH_LABEL.get(c, c)}: {safe(e)}")
+    return out, errs, ok
+
+
+ALFA_URL = "https://estore.alfa.com.lb/api/vanity/numbers"
+PRICES = {}
+
+
+def fetch_alfa():
+    """قسم Special Numbers (vanity) في estore.alfa.com.lb - API عام بدون تسجيل دخول."""
+    out, page = {}, 1
+    while page <= 50:
+        r = requests.get(ALFA_URL, params={"page": page, "limit": 100}, headers=UA, timeout=30)
+        r.raise_for_status()
+        j = r.json()
+        for d in j["data"]:
+            if d.get("reservation_status") != "available":
+                continue
+            tier = d["tier"]["name"]
+            if tier.lower() != "regular":  # بدون الأرقام العادية
+                out[d["phone_number"]] = f"Alfa ({tier})"
+                PRICES[d["phone_number"]] = d.get("price")
+        p = j["pagination"]
+        if page * p["limit"] >= p["count"] or not j["data"]:
+            break
+        page += 1
+    return out
+
+
+def collect():
+    """يرجع (الأرقام، الأخطاء، المصادر التي نجح جلبها)."""
+    res, errs, ok = {}, [], []
+    with ThreadPoolExecutor(len(TOUCH_CATEGORIES) + 1) as ex:  # كل المصادر معًا
+        alfa = ex.submit(fetch_alfa)
+        for n, e, o in ex.map(lambda c: fetch_touch([c]), TOUCH_CATEGORIES):
+            res.update(n)
+            errs += e
+            ok += o
+        try:
+            res.update(alfa.result())
+            ok.append("Alfa")
+        except Exception as e:
+            errs.append(f"Alfa: {safe(e)}")
+    return res, errs, ok
+
+
+# ---------- تلغرام ----------
+def safe(e):
+    """نص الخطأ بدون التوكن."""
+    s = str(e)
+    return s.replace(TOKEN, "***") if TOKEN else s
+
+
+def split_text(text, limit=3800):
+    """يقسم الرسالة عند نهاية سطر حتى لا ينقطع رقم بالنص."""
+    parts, cur = [], ""
+    for line in text.split("\n"):
+        while len(line) > limit:
+            if cur:
+                parts.append(cur)
+                cur = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if cur and len(cur) + 1 + len(line) > limit:
+            parts.append(cur)
+            cur = line
+        else:
+            cur = f"{cur}\n{line}" if cur else line
+    return parts + [cur] if cur else parts
+
+
+def send(chat, text):
+    """يرسل الرسالة ويرمي خطأ إذا لم يقبلها تلغرام."""
+    for part in split_text(text):
+        for attempt in range(3):
+            j = requests.post(f"{API}/sendMessage", data={"chat_id": chat, "text": part}, timeout=30).json()
+            if j.get("ok"):
+                break
+            wait = (j.get("parameters") or {}).get("retry_after")
+            if wait is None or wait > 60 or attempt == 2:
+                raise RuntimeError(f"Telegram: {j.get('description', 'send failed')}")
+            time.sleep(wait + 1)
+
+
+TIER_ORDER = ["diamond a", "diamond b", "diamond", "golden", "gold", "silver", "bronze", "chrome"]
+TIER_ICON = {"diamond": "💎", "golden": "🥇", "gold": "🥇", "silver": "🥈", "bronze": "🥉", "chrome": "🔘"}
+
+
+def split_src(src):
+    op, _, rest = src.partition(" (")
+    return op, rest.rstrip(")")
+
+
+def tier_key(t):
+    t = t.lower()
+    for i, k in enumerate(TIER_ORDER):
+        if t.startswith(k):
+            return i
+    return 99
+
+
+def tier_icon(t):
+    t = t.lower()
+    return next((v for k, v in TIER_ICON.items() if t.startswith(k)), "✨")
+
+
+def source_of(src):
+    """'Touch (Golden)' -> 'Touch:golden' ، 'Alfa (...)' -> 'Alfa'"""
+    op, tier = split_src(src)
+    if op == "Alfa":
+        return "Alfa"
+    return "Touch:" + next((k for k, v in TOUCH_LABEL.items() if v == tier), tier)
+
+
+def mark_seen(st, nums):
+    st["seen"] = list(set(st["seen"]) | set(nums))
+    save_state(st)
+
+
+def baseline(st, nums, ok):
+    """أول جلب ناجح لأي مصدر يُحفظ بدون إشعار، حتى لا تصل كل أرقامه كأنها جديدة."""
+    first = set(ok) - set(st["ready"])
+    if not first:
+        return 0
+    old = [n for n, src in nums.items() if source_of(src) in first]
+    st["ready"] = sorted(set(st["ready"]) | first)
+    mark_seen(st, old)
+    return len(old)
+
+
+def queue_new(st, nums):
+    """يضع كل رقم جديد كرسالة مستقلة في صندوق كل حساب مفعّل."""
+    if not nums:
+        return
+    for n in sorted(nums, key=lambda n: (tier_key(split_src(nums[n])[1]), n)):
+        op, tier = split_src(nums[n])
+        price = PRICES.get(n)
+        text = f"🔔 رقم جديد\n{tier_icon(tier)} {op} — {tier}\n{pretty(n)}" + (f"   ${price}" if price else "")
+        for chat, active in st["chats"].items():
+            if active:
+                st["outbox"].setdefault(chat, []).append(text)
+    mark_seen(st, nums)
+
+
+def flush_outbox(st):
+    """تُحذف الرسالة من الصندوق فقط بعد أن يقبلها تلغرام. فشل حساب لا يؤثر على الآخر."""
+    for chat, box in list(st["outbox"].items()):
+        while box and st["chats"].get(chat):
+            try:
+                send(chat, box[0])
+            except Exception as e:
+                print(f"send failed ({len(box)} pending):", safe(e))
+                if "Forbidden" in str(e) or "chat not found" in str(e):  # حظر البوت أو حذف المحادثة
+                    st["chats"].pop(chat, None)
+                    st["outbox"].pop(chat, None)
+                    save_state(st)
+                break
+            box.pop(0)
+            save_state(st)
+            time.sleep(1)  # حد تلغرام: رسالة بالثانية تقريبًا لنفس المحادثة
+
+
+def check_and_notify(st):
+    nums, errs, ok = collect()
+    if errs:
+        print("errors:", errs)
+    baseline(st, nums, ok)
+    seen = set(st["seen"])
+    queue_new(st, {n: s for n, s in nums.items() if n not in seen})
+    flush_outbox(st)
+
+
+def single_instance():
+    """يمنع تشغيل نسختين معًا، لأنهما تتنازعان على الرسائل وملف الحالة."""
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 47653))
+        s.listen(1)
+    except OSError:
+        raise SystemExit("البوت شغّال أصلًا في نافذة أخرى. لا حاجة لتشغيله مرة ثانية.")
+    return s
+
+
+def main():
+    if not TOKEN:
+        raise SystemExit("ضع BOT_TOKEN في ملف .env")
+    lock = single_instance()  # يبقى محجوزًا طالما البوت يعمل
+    st = load_state()
+    if "ready" not in st:  # ترقية ملف حالة قديم: مصادره محفوظة أصلًا
+        st["ready"] = [f"Touch:{c}" for c in TOUCH_CATEGORIES] + ["Alfa"] if st["seen"] else []
+    if "chats" not in st:  # ترقية: من حساب واحد إلى عدة حسابات
+        st["chats"] = {str(st["chat_id"]): st["active"]} if st["chat_id"] else {}
+    st.setdefault("outbox", {})
+    offset, last = None, 0
+    print("Bot running...")
+    while True:
+        try:
+            r = requests.get(f"{API}/getUpdates", params={"timeout": 20, "offset": offset}, timeout=40).json()
+            if not r.get("ok"):
+                raise RuntimeError(f"Telegram: {r.get('description')} - check BOT_TOKEN in .env")
+            for u in r.get("result", []):
+                offset = u["update_id"] + 1
+                m = u.get("message") or {}
+                text, chat = m.get("text", ""), (m.get("chat") or {}).get("id")
+                if not chat:
+                    continue
+                chat = str(chat)
+                cmd = text.split()[0].split("@")[0].lower() if text.startswith("/") else ""
+                if cmd == "/start":
+                    st["chat_id"] = st["chat_id"] or chat
+                    st["chats"][chat] = True
+                    save_state(st)
+                    if not st["ready"]:
+                        nums, errs, ok = collect()
+                        count = baseline(st, nums, ok)
+                        msg = f"تم حفظ {count} رقم مميز موجود حاليًا. أي رقم مميز جديد بيوصلك إشعار فيه عند الفحص التالي."
+                        if errs:
+                            msg += "\n⚠️ تعذّر جلب بعض المصادر وسأعيد المحاولة:\n" + "\n".join(errs)
+                        send(chat, msg)
+                    send(chat, f"البوت شغّال. بفحص تلقائيًا كل {CHECK_MIN} دقيقة وببعتلك كل رقم مميز جديد لحاله.")
+                elif cmd == "/stop" and chat in st["chats"]:
+                    st["chats"][chat] = False
+                    st["outbox"].pop(chat, None)
+                    save_state(st)
+                    send(chat, "تم إيقاف التنبيهات. /start لتشغيلها.")
+            if any(st["chats"].values()) and time.time() - last > CHECK_MIN * 60:
+                last = time.time()
+                check_and_notify(st)
+        except Exception as e:
+            print("error:", safe(e))
+            time.sleep(5)
+
+
+if __name__ == "__main__":
+    main()

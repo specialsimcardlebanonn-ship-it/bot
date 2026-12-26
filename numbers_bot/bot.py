@@ -318,14 +318,36 @@ def baseline(st, nums, ok):
     return len(old)
 
 
-def queue_new(st, nums):
+GONE_CHECKS = 3  # يُعتبر الرقم محجوزًا بعد غيابه هذا العدد من الفحوصات المتتالية
+
+
+def track_returned(st, nums, errs):
+    """يرجع الأرقام القديمة التي اختفت ثم عادت متوفرة، ويحدّث سجل الأرقام الغائبة."""
+    gone = st.setdefault("gone", {})
+    before = dict(gone)
+    returned = {n for n in nums if gone.pop(n, 0) >= GONE_CHECKS}
+    # مصدر كبير رجع فارغًا فجأة = عطل عندهم على الأغلب، فلا نعتبر أرقامه محجوزة. الفئات الصغيرة قد تنفد فعلًا.
+    srcs = [source_of(src) for src in nums.values()]
+    now = set(srcs)
+    had = set(st.get("had", []))
+    if not errs and had <= now:
+        for n in set(st["seen"]) - set(nums):
+            gone[n] = min(gone.get(n, 0) + 1, GONE_CHECKS)
+    st["had"] = sorted(had | {s for s in now if srcs.count(s) >= 20})
+    if gone != before or set(st["had"]) != had:
+        save_state(st)
+    return returned
+
+
+def queue_new(st, nums, returned=()):
     """يضع كل رقم جديد كرسالة مستقلة في صندوق كل حساب مفعّل."""
     if not nums:
         return
     for n in sorted(nums, key=lambda n: (tier_key(split_src(nums[n])[1]), n)):
         op, tier = split_src(nums[n])
         price = PRICES.get(n)
-        text = f"🔔 رقم جديد\n{tier_icon(tier)} {op} — {tier}\n{pretty(n)}" + (f"   ${price}" if price else "")
+        title = "🔄 رقم رجع متوفر" if n in returned else "🔔 رقم جديد"
+        text = f"{title}\n{tier_icon(tier)} {op} — {tier}\n{pretty(n)}" + (f"   ${price}" if price else "")
         for chat, active in st["chats"].items():
             if active:
                 st["outbox"].setdefault(chat, []).append(text)
@@ -356,7 +378,8 @@ def check_and_notify(st):
         print("errors:", errs)
     baseline(st, nums, ok)
     seen = set(st["seen"])
-    queue_new(st, {n: s for n, s in nums.items() if n not in seen})
+    returned = track_returned(st, nums, errs)
+    queue_new(st, {n: s for n, s in nums.items() if n not in seen or n in returned}, returned)
     remote_sync(st)  # قبل الإرسال: إذا انقطع البوت تبقى الرسائل المعلّقة محفوظة
     flush_outbox(st)
     remote_sync(st)

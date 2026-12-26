@@ -74,6 +74,81 @@ def save_state(s):
     tmp = STATE_FILE.with_suffix(".tmp")
     tmp.write_text(json.dumps(s), encoding="utf-8")
     os.replace(tmp, STATE_FILE)
+    REMOTE["dirty"] = True
+
+
+# ---------- نسخة الحالة في تلغرام ----------
+# الاستضافة المجانية تمسح الملفات عند كل إعادة تشغيل، لذلك تُحفظ الحالة كملف مثبّت في محادثة CHAT_ID.
+OWNER = (os.environ.get("CHAT_ID") or "").strip()
+REMOTE_NAME = "bot_state.json"
+REMOTE = {"on": bool(OWNER), "msg": None, "dirty": False}
+
+
+def tg(method, **kw):
+    j = requests.post(f"{API}/{method}", timeout=30, **kw).json()
+    if not j.get("ok"):
+        raise RuntimeError(f"Telegram {method}: {j.get('description', 'failed')}")
+    return j["result"]
+
+
+def remote_load():
+    """يرجع الحالة المحفوظة في تلغرام، أو None إذا لم توجد. يرمي خطأ إذا تعذّرت القراءة."""
+    pin = tg("getChat", data={"chat_id": OWNER}).get("pinned_message") or {}
+    doc = pin.get("document") or {}
+    if doc.get("file_name") != REMOTE_NAME:
+        return None
+    path = tg("getFile", data={"file_id": doc["file_id"]})["file_path"]
+    r = requests.get(f"https://api.telegram.org/file/bot{TOKEN}/{path}", timeout=30)
+    r.raise_for_status()
+    st = r.json()
+    REMOTE["msg"] = pin["message_id"]
+    return st
+
+
+def restore_state():
+    """الملف المحلي أحدث إن وجد، وإلا نسخة تلغرام. لا نبدأ من الصفر بسبب عطل مؤقت، حتى لا تضيع الذاكرة."""
+    while REMOTE["on"]:
+        try:
+            saved = remote_load()
+            if saved and not STATE_FILE.exists():
+                return saved
+            break
+        except Exception as e:
+            print("state restore failed:", safe(e), flush=True)
+            if "chat not found" in str(e) or "Forbidden" in str(e):
+                print("CHAT_ID is wrong or never started the bot - Telegram backup is OFF", flush=True)
+                REMOTE["on"] = False
+            else:
+                time.sleep(10)
+    return load_state()
+
+
+def remote_sync(st):
+    """يحدّث الملف المثبّت إذا تغيّرت الحالة. عند الفشل يعيد المحاولة في الدورة التالية."""
+    if not (REMOTE["on"] and REMOTE["dirty"]):
+        return
+    body = json.dumps(st).encode()
+    try:
+        if REMOTE["msg"]:
+            try:
+                tg("editMessageMedia", files={"f": (REMOTE_NAME, body)}, data={
+                    "chat_id": OWNER, "message_id": REMOTE["msg"],
+                    "media": json.dumps({"type": "document", "media": "attach://f"})})
+            except RuntimeError as e:
+                if "message to edit not found" in str(e) or "can't be edited" in str(e):
+                    REMOTE["msg"] = None  # حُذفت الرسالة: نرسل غيرها
+                elif "not modified" not in str(e):
+                    raise
+        if not REMOTE["msg"]:
+            m = tg("sendDocument", files={"document": (REMOTE_NAME, body)}, data={
+                "chat_id": OWNER, "disable_notification": "true",
+                "caption": "💾 ذاكرة البوت. لا تحذف هذه الرسالة ولا تلغِ تثبيتها."})
+            tg("pinChatMessage", data={
+                "chat_id": OWNER, "message_id": m["message_id"], "disable_notification": "true"})
+            REMOTE["msg"] = m["message_id"]
+        REMOTE["dirty"] = False
+    except Exception as e:
+        print("state backup failed:", safe(e), flush=True)
 
 
 def pretty(n):
@@ -282,7 +357,9 @@ def check_and_notify(st):
     baseline(st, nums, ok)
     seen = set(st["seen"])
     queue_new(st, {n: s for n, s in nums.items() if n not in seen})
+    remote_sync(st)  # قبل الإرسال: إذا انقطع البوت تبقى الرسائل المعلّقة محفوظة
     flush_outbox(st)
+    remote_sync(st)
 
 
 def single_instance():
@@ -301,7 +378,7 @@ def main():
         raise SystemExit("ضع BOT_TOKEN في ملف .env")
     lock = single_instance()
     threading.Thread(target=start_web_server, daemon=True).start()
-    st = load_state()
+    st = restore_state()
     if "ready" not in st:
         st["ready"] = [f"Touch:{c}" for c in TOUCH_CATEGORIES] + ["Alfa"] if st["seen"] else []
     if "chats" not in st:
@@ -309,7 +386,7 @@ def main():
     st.setdefault("outbox", {})
     offset, last = None, 0
     save_state(st)  # يكشف فورًا إذا كان المجلد غير قابل للكتابة
-    print(f"Bot running... state={STATE_FILE} seen={len(st['seen'])} chats={len(st['chats'])}", flush=True)
+    print(f"Bot running... state={STATE_FILE} seen={len(st['seen'])} chats={len(st['chats'])} telegram_backup={'on' if REMOTE['on'] else 'off'}", flush=True)
     while True:
         try:
             r = requests.get(f"{API}/getUpdates", params={"timeout": 20, "offset": offset}, timeout=40).json()
@@ -340,6 +417,7 @@ def main():
                     st["outbox"].pop(chat, None)
                     save_state(st)
                     send(chat, "تم إيقاف التنبيهات. /start لتشغيلها.")
+            remote_sync(st)
             if any(st["chats"].values()) and time.time() - last > CHECK_MIN * 60:
                 last = time.time()
                 check_and_notify(st)

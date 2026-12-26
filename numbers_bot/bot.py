@@ -20,7 +20,6 @@ from pathlib import Path
 import requests
 
 BASE = Path(__file__).parent
-STATE_FILE = BASE / "state.json"
 UA = {"User-Agent": "Mozilla/5.0"}
 
 
@@ -37,6 +36,9 @@ load_env()
 TOKEN = os.environ.get("BOT_TOKEN", "")
 CHECK_MIN = int(os.environ.get("CHECK_MINUTES", "2"))
 API = f"https://api.telegram.org/bot{TOKEN}"
+# على السيرفر: ضع DATA_DIR على مجلد دائم لا يُمسح عند إعادة التشغيل، وإلا تضيع الأرقام التي نزلت أثناء التوقف
+DATA_DIR = Path(os.environ.get("DATA_DIR") or BASE)
+STATE_FILE = DATA_DIR / "state.json"
 
 
 # ---------- خادم الويب (للاستضافة على 0.0.0.0) ----------
@@ -60,13 +62,18 @@ def start_web_server():
 
 # ---------- الحالة ----------
 def load_state():
-    if STATE_FILE.exists():
-        return json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    for f in (STATE_FILE, BASE / "state.json"):  # أول تشغيل مع DATA_DIR يبدأ من الملف المرفق مع البوت
+        if f.exists():
+            return json.loads(f.read_text(encoding="utf-8"))
     return {"chat_id": os.environ.get("CHAT_ID") or None, "seen": [], "active": True}
 
 
 def save_state(s):
-    STATE_FILE.write_text(json.dumps(s), encoding="utf-8")
+    """كتابة آمنة: إذا انقطع البوت أثناء الحفظ يبقى الملف السابق سليمًا."""
+    STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = STATE_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s), encoding="utf-8")
+    os.replace(tmp, STATE_FILE)
 
 
 def pretty(n):
@@ -301,7 +308,8 @@ def main():
         st["chats"] = {str(st["chat_id"]): st["active"]} if st["chat_id"] else {}
     st.setdefault("outbox", {})
     offset, last = None, 0
-    print("Bot running...")
+    save_state(st)  # يكشف فورًا إذا كان المجلد غير قابل للكتابة
+    print(f"Bot running... state={STATE_FILE} seen={len(st['seen'])} chats={len(st['chats'])}", flush=True)
     while True:
         try:
             r = requests.get(f"{API}/getUpdates", params={"timeout": 20, "offset": offset}, timeout=40).json()
